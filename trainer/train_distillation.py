@@ -1,6 +1,46 @@
+# =====================================================================================
+# MiniMind 知识蒸馏 (Knowledge Distillation, KD) 主脚本
+# =====================================================================================
+# 【核心目的】
+#   用一个大而强的 "教师模型 (teacher)" 引导一个小而快的 "学生模型 (student)" 训练，
+#   让学生获得接近教师的能力，但推理开销小得多。
+#
+# 【黑盒 vs 白盒蒸馏】
+#   - 黑盒蒸馏: 只看教师的 "最终答案"，本质等价于 SFT (CE(y_teacher, p_student))
+#              MiniMind 主线 SFT 数据里其实已经混入了大量 DeepSeek-R1/Qwen3 蒸馏出的高质量样本
+#   - 白盒蒸馏 (本脚本): 学习教师在 token 分布层面的偏好
+#              通过 KL 散度让学生的输出分布 p_student ≈ p_teacher
+#              相比黑盒能捕捉更细粒度的信号 (教师认为哪些候选 token 更相似)
+#
+# 【损失函数】
+#   total_loss = α · CE_loss + (1 - α) · Distill_loss
+#
+#   CE_loss    : 学生对真实 label 的交叉熵 (与 SFT 一致，只在 assistant 部分计算)
+#   Distill_loss (KL 散度):
+#       teacher_probs   = softmax(teacher_logits / T)
+#       student_logprobs = log_softmax(student_logits / T)
+#       distill = T^2 · KL(student_logprobs || teacher_probs)
+#
+#   T (temperature): 温度参数
+#       - T=1  : 保留原始 sharp 分布
+#       - T>1  : 分布变平滑，暴露更多 "教师认为哪些其他 token 也合理" 的信息
+#       - 乘 T^2 是为了保持梯度尺度和 T=1 时相当
+#
+# 【典型组合】
+#   - Teacher: MoE 模型 (198M-A64M)      → Student: Dense (64M)   同尺寸不同结构
+#   - Teacher: full_sft_768 (强)         → Student: 更小 hidden_size   跨尺寸蒸馏
+#   - 本脚本 sft_t2t_mini 数据即可复用: 老师做 assistant，学生做拟合
+#
+# 【运行方式】
+#   torchrun --nproc_per_node N train_distillation.py \
+#            --student_use_moe 0 --teacher_use_moe 1 \
+#            --from_student_weight full_sft --from_teacher_weight full_sft
+# =====================================================================================
+
 import os
 import sys
 
+# 让脚本可以以项目根为基准做绝对导入
 __package__ = "trainer"
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
@@ -23,23 +63,53 @@ warnings.filterwarnings('ignore')
 
 
 def distillation_loss(student_logits, teacher_logits, temperature=1.0, reduction='batchmean'):
+    """
+    白盒蒸馏损失: 让学生分布拟合教师分布 (KL 散度)。
+
+    数学定义:
+        p_teacher     = softmax(z_teacher / T)
+        log_p_student = log_softmax(z_student / T)
+        KL_loss       = T^2 · Σ p_teacher · (log_p_teacher - log_p_student)
+
+    - 温度 T 越大，分布越平滑，越能暴露 teacher 对 "次优 token" 的偏好
+    - T^2 是补偿系数: 温度缩放让梯度按 1/T^2 缩小，乘 T^2 使梯度尺度与 T=1 时接近
+    - detach + no_grad: teacher 只做前向，不参与反向传播 (节省显存)
+    """
     with torch.no_grad():
+        # softmax with temperature: 分布变平滑 (T>1) 或更尖锐 (T<1)
         teacher_probs = F.softmax(teacher_logits / temperature, dim=-1).detach()
 
+    # 学生这一侧要保留梯度，所以用 log_softmax 供 KL 使用
     student_log_probs = F.log_softmax(student_logits / temperature, dim=-1)
 
+    # F.kl_div(input, target): input 需要是 log 概率，target 是普通概率
+    # 即 KL(teacher || student)  ≈  Σ p_teacher · (log p_teacher - log p_student)
     kl = F.kl_div(
         student_log_probs,
         teacher_probs,
         reduction=reduction
     )
+    # 乘 T^2 是 Hinton 蒸馏论文里的梯度补偿
     return (temperature ** 2) * kl
 
 
 def train_epoch(epoch, loader, iters, teacher_model, lm_config_student, start_step=0, wandb=None, alpha=0.0, temperature=1.0):
+    """
+    单个 epoch 的蒸馏训练循环。
+
+    每步流程:
+      1) 学生前向 → 得 student_logits (带梯度)
+      2) 教师前向 (no_grad + eval) → 得 teacher_logits (裁到与学生同 vocab_size)
+      3) 计算两个 loss:
+         - ce_loss     : 学生 vs 真实 label 的交叉熵 (硬目标, 只在 assistant 部分)
+         - distill_loss: 学生分布 vs 教师分布的 KL 散度 (软目标)
+      4) 总 loss = α·ce + (1-α)·distill
+      5) 反向 → 只更新学生 (teacher 已 freeze)
+    """
     start_time = time.time()
     last_step = start_step
-    
+
+    # 教师模型全程 freeze + eval，只做前向推理
     if teacher_model is not None:
         teacher_model.eval()
         teacher_model.requires_grad_(False)
@@ -48,27 +118,33 @@ def train_epoch(epoch, loader, iters, teacher_model, lm_config_student, start_st
         last_step = step
         input_ids = input_ids.to(args.device)
         labels = labels.to(args.device)
+        # loss_mask: 只在 assistant 部分 (labels != -100) 上算 loss / KL
+        # [..., 1:] 是因为 next-token prediction 需错位: labels[t] 对应 logits[t-1]
         loss_mask = (labels[..., 1:] != -100).float()
         lr = get_lr(epoch * iters + step, args.epochs * iters, args.learning_rate)
         for param_group in optimizer.param_groups:
             param_group['lr'] = lr
 
-        # 前向传播（学生模型）
+        # ---- 学生前向 (会计算梯度) ----
         with autocast_ctx:
             res = model(input_ids)
+            # 舍掉最后一个位置 (无下一 token 可预测)，与 labels[..., 1:] 对齐
             student_logits = res.logits[..., :-1, :].contiguous()
 
-        # 教师模型前向传播（只在eval & no_grad）
+        # ---- 教师前向 (no_grad, 不算梯度、不留计算图) ----
         if teacher_model is not None:
             with torch.no_grad():
                 teacher_logits = teacher_model(input_ids).logits[..., :-1, :].contiguous()
+                # 若学生和教师 vocab_size 不同 (罕见)，裁到学生的 vocab_size 使两个分布对齐
                 vocab_size_student = student_logits.size(-1)
                 teacher_logits = teacher_logits[..., :vocab_size_student]
 
         # ========== 计算损失 ==========
-        # 1) Ground-Truth CE Loss
+        # 1) Ground-Truth CE Loss (硬目标, 与 SFT 一样, 只在 assistant 部分计算)
+        # shift_labels 错位对齐 logits
         shift_labels = labels[..., 1:].contiguous()
         loss_mask_flat = loss_mask.view(-1)
+        # reduction='none' → 逐 token loss，再用 mask 只对 assistant 部分求平均
         ce_loss = F.cross_entropy(
             student_logits.view(-1, student_logits.size(-1)),
             shift_labels.view(-1),
@@ -76,10 +152,12 @@ def train_epoch(epoch, loader, iters, teacher_model, lm_config_student, start_st
             reduction='none'
         )
         ce_loss_raw = torch.sum(ce_loss * loss_mask_flat) / (loss_mask_flat.sum() + 1e-8)
+        # MoE 学生还要加负载均衡辅助损失 (aux_loss 由模型 forward 内部计算好)
         if lm_config_student.use_moe: ce_loss = ce_loss_raw + res.aux_loss
         else: ce_loss = ce_loss_raw
 
-        # 2) Distillation Loss
+        # 2) Distillation Loss (软目标, 白盒 KL)
+        # 只在有效 token (loss_mask==1) 上算 KL，避免 padding/prompt 位置引入噪声
         if teacher_model is not None:
             distill_loss = distillation_loss(
                 student_logits.view(-1, student_logits.size(-1))[loss_mask_flat == 1],
@@ -90,8 +168,12 @@ def train_epoch(epoch, loader, iters, teacher_model, lm_config_student, start_st
             distill_loss = torch.tensor(0.0, device=args.device)
 
         # 3) 总损失 = alpha * CE + (1-alpha) * Distill
+        #    - alpha=1.0 : 退化为纯 SFT
+        #    - alpha=0.0 : 完全用教师分布 (不推荐, 完全没有真实 label 约束)
+        #    - alpha=0.5 : 硬软各半 (默认)
         loss = (alpha * ce_loss + (1 - alpha) * distill_loss) / args.accumulation_steps
 
+        # ---- 反向 + 优化 (只更新学生, teacher 已 freeze) ----
         scaler.scale(loss).backward()
 
         if step % args.accumulation_steps == 0:

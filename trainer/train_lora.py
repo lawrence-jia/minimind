@@ -1,6 +1,44 @@
+# =====================================================================================
+# MiniMind LoRA (Low-Rank Adaptation) 微调脚本
+# =====================================================================================
+# 【核心目的】
+#   在已完成 SFT 的模型上做 "参数高效微调 (PEFT)"，只训练极少量新增参数，
+#   即可让模型快速适应垂直领域 (如医学、法律、身份认知等) 而不损失通用能力。
+#
+# 【LoRA 原理】
+#   核心思想: 冻结原始权重 W (不训练)，在旁边注入低秩分支:
+#       W_new = W + ΔW = W + B·A
+#   其中:
+#       W ∈ R^{d×d}   (原始权重, 冻结)
+#       A ∈ R^{r×d}   (低秩矩阵, 训练)
+#       B ∈ R^{d×r}   (低秩矩阵, 训练, 初始为 0)
+#       r ≪ d        (秩, 通常 8/16/32; d=768 则参数量减少 ~24 倍)
+#
+#   前向计算变为:  y = x·W + x·A^T·B^T
+#   反向仅更新 A/B，训练参数量降到原来的 0.1% ~ 1%。
+#
+# 【与 Full SFT 的关键差异】
+#   1) apply_lora(model)       → 给所有 Linear 层旁挂上低秩分支
+#   2) 冻结非 LoRA 参数         → requires_grad = False，只训练 lora_A / lora_B
+#   3) optimizer 只优化 lora_params (省显存，梯度也只对 LoRA 计算)
+#   4) 学习率大 10 倍 (1e-4)     → LoRA 参数量小，需要更大 lr 才能有效学习
+#   5) save_lora() 只保存 LoRA 增量权重 (通常 MB 级别，vs 全参微调的 GB 级别)
+#   6) 推理时 [基模.pth + lora_xxx.pth] 组合加载，可通过 convert_model.py 合并
+#
+# 【典型应用】
+#   - 医疗领域适配 (lora_medical.jsonl)
+#   - 身份/角色扮演 (lora_identity.jsonl)
+#   - 多个 LoRA 权重可同时管理，按需切换
+#
+# 【运行方式】
+#   单卡: python train_lora.py --lora_name lora_medical
+#   多卡: torchrun --nproc_per_node 4 train_lora.py --lora_name lora_medical
+# =====================================================================================
+
 import os
 import sys
 
+# 让脚本可以以项目根为基准做绝对导入
 __package__ = "trainer"
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
@@ -23,30 +61,44 @@ warnings.filterwarnings('ignore')
 
 
 def train_epoch(epoch, loader, iters, lora_params, start_step=0, wandb=None):
+    """
+    单个 epoch 的 LoRA 训练循环。逻辑与 full_sft 大同小异，主要差异:
+      - clip_grad_norm_ 只裁剪 lora_params (非 LoRA 参数已冻结，无梯度)
+      - save 时调用 save_lora(...) 只保存 LoRA 增量权重，不保存整个模型
+    """
     start_time = time.time()
     last_step = start_step
     for step, (input_ids, labels) in enumerate(loader, start=start_step + 1):
+        # ---- 数据搬到 GPU (SFT 数据格式, 含 loss mask) ----
         input_ids = input_ids.to(args.device)
         labels = labels.to(args.device)
         last_step = step
+
+        # ---- 余弦退火 lr ----
         lr = get_lr(epoch * iters + step, args.epochs * iters, args.learning_rate)
         for param_group in optimizer.param_groups:
             param_group['lr'] = lr
 
+        # ---- 前向 + loss (autocast 自动混合精度) ----
         with autocast_ctx:
             res = model(input_ids, labels=labels)
+            # 虽然 backbone 冻结，但前向仍会计算完整 forward
+            # 只是反向时非 LoRA 参数不会累积梯度
             loss = res.loss + res.aux_loss
             loss = loss / args.accumulation_steps
 
+        # ---- 反向 (只有 lora_A / lora_B 会得到梯度) ----
         scaler.scale(loss).backward()
 
         if step % args.accumulation_steps == 0:
             scaler.unscale_(optimizer)
+            # 只对 LoRA 参数做梯度裁剪 (非 LoRA 参数已冻结)
             torch.nn.utils.clip_grad_norm_(lora_params, args.grad_clip)
             scaler.step(optimizer)
             scaler.update()
             optimizer.zero_grad(set_to_none=True)
 
+        # ---- 日志 ----
         if step % args.log_interval == 0 or step == iters:
             spend_time = time.time() - start_time
             current_loss = loss.item() * args.accumulation_steps
@@ -57,12 +109,14 @@ def train_epoch(epoch, loader, iters, lora_params, start_step=0, wandb=None):
             Logger(f'Epoch:[{epoch + 1}/{args.epochs}]({step}/{iters}), loss: {current_loss:.4f}, logits_loss: {current_logits_loss:.4f}, aux_loss: {current_aux_loss:.4f}, lr: {current_lr:.8f}, epoch_time: {eta_min:.1f}min')
             if wandb: wandb.log({"loss": current_loss, "logits_loss": current_logits_loss, "aux_loss": current_aux_loss, "learning_rate": current_lr, "epoch_time": eta_min})
 
+        # ---- 保存 LoRA 权重 ----
         if (step % args.save_interval == 0 or step == iters) and is_main_process():
             model.eval()
             moe_suffix = '_moe' if lm_config.use_moe else ''
             lora_save_path = f'{args.save_dir}/{args.lora_name}_{lm_config.hidden_size}{moe_suffix}.pth'
-            # LoRA只保存LoRA权重
+            # save_lora 只提取名字带 'lora' 的参数保存，得到 lora_xxx_768.pth (小文件)
             save_lora(model, lora_save_path)
+            # 完整续训检查点仍保存全部状态 (用于恢复训练)
             lm_checkpoint(lm_config, weight=args.lora_name, model=model, optimizer=optimizer, scaler=scaler, epoch=epoch, step=step, wandb=wandb, save_dir='../checkpoints')
             model.train()
 
@@ -126,17 +180,20 @@ if __name__ == "__main__":
         wandb.init(project=args.wandb_project, name=wandb_run_name, id=wandb_id, resume=resume)
     
     # ========== 5. 定义模型、应用LoRA、冻结非LoRA参数 ==========
+    # apply_lora: 遍历模型的 Linear 层，给每个 Linear 旁挂上 LoRA(A, B) 低秩分支
+    #             forward 被 monkey-patch 为 y = x·W + x·A^T·B^T (B 初始为 0，因此起点等效于原模型)
     model, tokenizer = init_model(lm_config, args.from_weight, device=args.device)
     apply_lora(model)
     
-    # 统计参数
+    # 统计参数量对比 (LoRA 通常占总参数量的 0.1% ~ 1%)
     total_params = sum(p.numel() for p in model.parameters())
     lora_params_count = sum(p.numel() for name, p in model.named_parameters() if 'lora' in name)
     Logger(f"LLM 总参数量: {total_params / 1e6:.3f} M")
     Logger(f"LoRA 参数量: {lora_params_count / 1e6:.3f} M")
     Logger(f"LoRA 参数占比: {lora_params_count / total_params * 100:.2f}%")
     
-    # 冻结非LoRA参数，收集LoRA参数
+    # 冻结非 LoRA 参数 (requires_grad=False) → backbone 不再更新
+    # 收集 LoRA 参数 (requires_grad=True) → 交给 optimizer 训练
     lora_params = []
     for name, param in model.named_parameters():
         if 'lora' in name:
@@ -146,6 +203,9 @@ if __name__ == "__main__":
             param.requires_grad = False
     
     # ========== 6. 定义数据和优化器 ==========
+    # LoRA 使用与 SFT 相同的数据格式 (对话 jsonl + loss mask)
+    # 关键点: AdamW 只接收 lora_params, 而不是整个 model.parameters()
+    #        这样优化器的 momentum / variance 状态只需为极少量参数分配显存
     train_ds = SFTDataset(args.data_path, tokenizer, max_length=args.max_seq_len)
     train_sampler = DistributedSampler(train_ds) if dist.is_initialized() else None
     scaler = torch.cuda.amp.GradScaler(enabled=(args.dtype == 'float16'))
@@ -161,6 +221,8 @@ if __name__ == "__main__":
         start_step = ckp_data.get('step', 0)
     
     # ========== 8. 编译和分布式包装 ==========
+    # 注意: LoRA 通过 monkey-patch 方式修改 forward，与 torch.compile 的图捕获不兼容
+    #      如果误设 use_compile=1，这里会自动降级并给出提示
     if args.use_compile == 1:
         args.use_compile = 0
         Logger('[LoRA] monkey-patch forward 与 torch.compile 不兼容，use_compile 已自动关闭')
